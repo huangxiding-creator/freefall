@@ -114,6 +114,10 @@ pub fn user_monitor(mut monitor: ChannelMonitor) -> UserMonitor {
 /// Linux backends (Linux only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if runner::asked_for_help(&args) {
+        println!("{}", runner::help(&runner::program_name("freefall-linux")));
+        return 0;
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {

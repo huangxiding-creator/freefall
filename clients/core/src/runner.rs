@@ -69,8 +69,69 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+/// The command line of a client binary (Windows and Linux share it); printed
+/// for a bad argument. Every flag is optional: `--help` says what each does.
+pub const USAGE: &str = "usage: <client> [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] \
+                        [--private APP] [--seconds N]";
+
+/// `--help` or `-h` on the command line, as a flag: the value of `--text` or
+/// another flag that takes one is a request, not a question for the client.
+pub fn asked_for_help(args: &[String]) -> bool {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return true,
+            "--brain" | "--text" | "--mode" | "--private" | "--seconds" => {
+                it.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// This binary's name for usage text: the file name it was started as, or
+/// `fallback` when that cannot be read.
+pub fn program_name(fallback: &str) -> String {
+    std::env::args()
+        .next()
+        .and_then(|a| a.rsplit(['\\', '/']).next().map(str::to_string))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// What `--help` prints: the command line with this binary's name, then each
+/// flag. A user who asks for help has made no mistake, so it is not an error.
+pub fn help(program: &str) -> String {
+    let mut lines = vec![format!(
+        "usage: {program} [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] \
+         [--private APP] [--seconds N]"
+    )];
+    lines.extend(
+        [
+            "",
+            "Dry-run is the default: every step is planned and shown, nothing is posted.",
+            "Esc twice stops the run.",
+            "",
+            "--fake          fake backends: nothing on this machine is captured or touched",
+        ]
+        .map(String::from),
+    );
+    lines.push(format!(
+        "--brain URL     the brain's WebSocket address (default {DEFAULT_BRAIN_URL})"
+    ));
+    lines.extend(
+        [
+            "--text TEXT     what to do; without it the run only checks the connection",
+            "--mode M        dry-run (default), background (acts inside the target app; the pointer never",
+            "                moves) or guide (explains and points, never acts)",
+            "--private APP   share and read only the running app APP (its executable name, e.g. notepad)",
+            "--seconds N     stop after N seconds (default 30)",
+        ]
+        .map(String::from),
+    );
+    lines.join("\n")
+}
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -326,6 +387,17 @@ mod tests {
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
+        assert!(asked_for_help(&s(&["--help"])) && asked_for_help(&s(&["--text", "hi", "-h"])));
+        assert!(
+            !asked_for_help(&s(&["--text", "--help"])),
+            "a request that happens to say --help"
+        );
+        let help = help("freefall-windows");
+        assert!(help.starts_with("usage: freefall-windows [--fake] ["), "{help}");
+        assert!(
+            help.contains("--private APP") && help.contains(DEFAULT_BRAIN_URL),
+            "{help}"
+        );
         assert_eq!(
             parse_args(&s(&["--mode", "background", "--private", "FixtureApp"]))
                 .unwrap()
