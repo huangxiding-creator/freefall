@@ -289,7 +289,15 @@ impl WinCapture {
         if !self.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
             let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
+                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(|e| {
+                    // Tool windows are not listed any more (winlist); this is a
+                    // window of another kind that capture refuses on this
+                    // Windows, so its class is what a report needs.
+                    format!(
+                        "capture: Windows.Graphics.Capture refused the window {:?}: {e}",
+                        probe::class_of(hwnd)
+                    )
+                })?;
             self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;

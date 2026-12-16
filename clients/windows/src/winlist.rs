@@ -24,8 +24,10 @@ pub struct RawWindow {
     /// DWMWA_CLOAKED: on another virtual desktop, or a suspended UWP frame.
     pub cloaked: bool,
     pub iconic: bool,
-    /// WS_EX_TOOLWINDOW without WS_EX_APPWINDOW (tooltips, floating palettes
-    /// still count: they are the app's pixels; only invisible ones are dropped).
+    /// WS_EX_TOOLWINDOW: tooltips and floating palettes, and the helper
+    /// windows Windows and other software put inside an app's process
+    /// (input-method and touch-keyboard indicators, injected overlays). None
+    /// of them are part of a Private-mode frame; see `on_screen`.
     pub tool: bool,
     /// DWMWA_EXTENDED_FRAME_BOUNDS: `[left, top, right, bottom]` in physical
     /// pixels, without the invisible resize borders.
@@ -77,10 +79,20 @@ pub fn owner(w: &RawWindow) -> (u32, isize) {
 }
 
 impl RawWindow {
+    /// Shown in a Private-mode frame: visible now, and one of the windows
+    /// Windows.Graphics.Capture can make a capture item for. Tool windows
+    /// are left out although they are visible: on Windows 10 22H2 capture
+    /// refused every visible tool window on a desktop with E_INVALIDARG and
+    /// accepted every other window, and a process with a text input soon
+    /// owns visible ones it did not make (the input-method indicator, an
+    /// overlay another program injects). Listed as one, they made the whole
+    /// Private-mode frame fail closed. Their pixels are lost (a tooltip, a
+    /// floating palette); nothing else is.
     pub fn on_screen(&self) -> bool {
         self.visible
             && !self.cloaked
             && !self.iconic
+            && !self.tool
             && self.bounds[2] > self.bounds[0]
             && self.bounds[3] > self.bounds[1]
     }
@@ -92,7 +104,10 @@ impl RawWindow {
 
 /// Visible windows (not cloaked, not minimized) with their owning app
 /// instance; windows whose process start time cannot be read are left out
-/// (they can never match a binding). Order kept: topmost first.
+/// (they can never match a binding). Order kept: topmost first. A cloaked,
+/// minimized or tool window is listed with `on_screen` false: still this
+/// app's window, not part of a Private-mode frame (the reason is on
+/// `RawWindow::on_screen`).
 pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>) -> Vec<(isize, WindowInfo)> {
     raws.iter()
         .filter(|w| w.visible)
@@ -210,6 +225,38 @@ mod tests {
         );
         assert!(!list[1].1.on_screen, "cloaked is not on screen");
         assert!(!list[2].1.on_screen, "minimized is not on screen");
+    }
+
+    /// Measured on Windows 10 22H2: capture refused every visible tool window
+    /// and accepted every other window, and the fixture's own process grew a
+    /// visible tool window a few seconds after it started (first reported
+    /// from a real Windows desktop, where Private mode then failed closed).
+    #[test]
+    fn tool_windows_are_the_apps_but_never_part_of_a_private_frame() {
+        let mut indicator = raw(9, 10, [400, 50, 500, 150]);
+        indicator.tool = true;
+        indicator.class = "UAC Input Indicator".into();
+        let raws = [raw(1, 10, [100, 50, 500, 350]), indicator.clone()];
+        let list = window_infos(&raws, &|pid| Some(pid as u64));
+        assert_eq!(list.len(), 2, "a tool window is still listed: {list:?}");
+        assert_eq!(list[1].1.owner.pid, 10, "and still its app's");
+        assert!(list[0].1.on_screen);
+        assert!(!list[1].1.on_screen, "a tool window is never shown");
+        let me = TargetBinding {
+            pid: 10,
+            start_time: 10,
+        };
+        assert_eq!(
+            paint_order(&list, me),
+            vec![(1, [100.0, 50.0, 400.0, 300.0])],
+            "only the window capture can make an item for"
+        );
+        // An app that shows nothing but a tool window cannot be bound: capture
+        // would fail closed on the first frame, so say so up front.
+        let only_tool = window_infos(&[indicator.clone()], &|pid| Some(pid as u64));
+        let image = |pid: u32| Some(format!(r"C:\x\app{pid}.exe"));
+        assert!(find_target(&only_tool, "app10", &image).is_err());
+        assert_eq!(find_target(&list, "app10", &image).unwrap(), me);
     }
 
     #[test]

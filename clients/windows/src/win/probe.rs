@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -90,6 +90,12 @@ pub fn pid_of(h: HWND) -> u32 {
     // SAFETY: valid out pointer; an invalid hwnd yields pid 0.
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     pid
+}
+
+/// GetClassNameW of a top-level window handle ("" for a stale one), to name
+/// a window in an error.
+pub fn class_of(raw: isize) -> String {
+    class_name(hwnd(raw))
 }
 
 unsafe extern "system" fn collect(h: HWND, lparam: LPARAM) -> BOOL {
@@ -183,7 +189,7 @@ fn raw_window(h: HWND) -> RawWindow {
             visible: IsWindowVisible(h).as_bool(),
             cloaked,
             iconic: IsIconic(h).as_bool(),
-            tool: ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0,
+            tool: ex & WS_EX_TOOLWINDOW.0 != 0,
             bounds: [r.left, r.top, r.right, r.bottom],
         }
     }
