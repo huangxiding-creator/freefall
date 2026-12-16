@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import socket
+import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 
 import pytest
@@ -72,10 +76,13 @@ def test_windows_serve_and_bridge_end_to_end(monkeypatch, tmp_path):
 
     async def run():
         ready = asyncio.get_running_loop().create_future()
+        real_listen = server.listen
 
         @asynccontextmanager
         async def capture_port(*args, **kwargs):
-            async with server.listen(*args, **kwargs) as listener:
+            # The original listener: after the patch below, `server.listen` is
+            # this function, which called itself and never reached `ready`.
+            async with real_listen(*args, **kwargs) as listener:
                 ready.set_result(listener.sockets[0].getsockname()[1])
                 yield listener
 
@@ -101,3 +108,80 @@ def test_windows_serve_and_bridge_end_to_end(monkeypatch, tmp_path):
         assert not control.exists()
 
     asyncio.run(run())
+
+
+WINDOWS_ONLY = pytest.mark.skipif(sys.platform != "win32", reason="Windows console control events")
+
+
+@WINDOWS_ONLY
+def test_console_handler_removes_the_endpoint_and_leaves_ctrl_c_to_python(tmp_path):
+    endpoint = tmp_path / "control-1234.json"
+    endpoint.write_text("{}", encoding="utf-8")
+
+    async def run():
+        with server._ConsoleStop(endpoint) as stop:
+            assert stop.installed, "no console: the handler could not be installed"
+            assert stop._control(server._CTRL_C_EVENT) is False
+            assert endpoint.exists(), "Ctrl+C: serve() unwinds and removes it"
+            endpoint.write_text("{}", encoding="utf-8")
+            assert stop._control(server._CTRL_CLOSE_EVENT) is True
+            assert not endpoint.exists(), "a closing console never comes back to serve()"
+            endpoint.write_text("{}", encoding="utf-8")
+            assert stop._control(server._CTRL_BREAK_EVENT) is True
+            assert not endpoint.exists()
+            # Then it ends serve() the way Ctrl+C does.
+            await asyncio.sleep(3600)
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(run())
+
+
+# Join the brain's console and send its process group Ctrl+Break, from a
+# helper process: the test's own console is left alone.
+_CTRL_BREAK = """
+import ctypes, sys, time
+k = ctypes.windll.kernel32
+pid = int(sys.argv[1])
+k.FreeConsole()
+ok = k.AttachConsole(pid) and k.GenerateConsoleCtrlEvent(1, pid)
+time.sleep(1)
+k.FreeConsole()
+sys.exit(0 if ok else 1)
+"""
+
+
+@WINDOWS_ONLY
+def test_ctrl_break_ends_the_brain_and_removes_its_endpoint(tmp_path):
+    """A real brain process, stopped the way a supervisor stops a hidden one."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    # Path.home() is USERPROFILE on Windows: the endpoint lands here, not in the real one.
+    env = {**os.environ, "USERPROFILE": str(tmp_path)}
+    command = [sys.executable, "-m", "freefall.cli", "serve", "--host", "127.0.0.1", "--port", str(port)]
+    command += ["--provider", "fake:demo", "--decider", "local"]
+    brain = subprocess.Popen(
+        command,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
+    )
+    endpoint = tmp_path / ".freefall" / f"control-{port}.json"
+    try:
+        deadline = time.monotonic() + 60
+        while not endpoint.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert endpoint.exists(), "the brain wrote no endpoint"
+        helper = subprocess.run(
+            [sys.executable, "-c", _CTRL_BREAK, str(brain.pid)], capture_output=True, text=True, timeout=30
+        )
+        assert helper.returncode == 0, helper.stderr
+        out, _ = brain.communicate(timeout=30)
+    finally:
+        if brain.poll() is None:
+            brain.kill()
+            brain.communicate()
+    assert brain.returncode == 0, out
+    assert not endpoint.exists(), "the endpoint stayed behind"

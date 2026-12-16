@@ -3,7 +3,9 @@
 POSIX uses a unix socket in ~/.freefall (0700). Windows has no asyncio unix
 server, so there the control channel is a loopback TCP port; its port and a
 random per-run token go to ~/.freefall/control-<port>.json, protected by the
-user profile's ACLs, and every request must carry that token.
+user profile's ACLs, and every request must carry that token. The file goes
+when the brain stops: on Ctrl+C, and (from the console's own handler) on
+Ctrl+Break, a closing console, logoff or shutdown.
 """
 
 import asyncio
@@ -152,6 +154,60 @@ async def _start_windows_control(hub, path):
     return _WindowsControl(server, path)
 
 
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _CTRL_C_EVENT, _CTRL_BREAK_EVENT, _CTRL_CLOSE_EVENT = 0, 1, 2
+    _HANDLER_ROUTINE = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    _kernel32 = ctypes.windll.kernel32
+    _kernel32.SetConsoleCtrlHandler.argtypes = [_HANDLER_ROUTINE, wintypes.BOOL]
+    _kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+
+
+def _interrupt() -> None:
+    raise KeyboardInterrupt
+
+
+class _ConsoleStop:
+    """Windows: Ctrl+Break, a closing console, logoff and shutdown end the
+    process without unwinding `serve` (only Ctrl+C became a KeyboardInterrupt
+    there), so the endpoint file stayed behind. It is removed from the
+    console's handler thread instead, and Ctrl+Break also ends `serve` the
+    way Ctrl+C does. The other three never come back to this process.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.loop = asyncio.get_running_loop()
+        self._callback = _HANDLER_ROUTINE(self._control)
+
+    def __enter__(self):
+        # Without a console (started by a program that has none) there is no
+        # event to receive, and the call fails: nothing to install then.
+        self.installed = bool(_kernel32.SetConsoleCtrlHandler(self._callback, True))
+        return self
+
+    def __exit__(self, *exc):
+        if self.installed:
+            _kernel32.SetConsoleCtrlHandler(self._callback, False)
+        return False
+
+    def _control(self, event):
+        if event == _CTRL_C_EVENT:
+            return False  # KeyboardInterrupt unwinds serve(), which removes the file
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if event == _CTRL_BREAK_EVENT:
+            try:
+                self.loop.call_soon_threadsafe(_interrupt)
+            except RuntimeError:  # the loop is closing: serve() is already leaving
+                pass
+        return True
+
+
 class _ProbeFilter(logging.Filter):
     """Drop websockets' "opening handshake failed" traceback when the peer was
     only checking the port: the macOS app connects and closes to see whether a
@@ -184,4 +240,8 @@ async def serve(host, port, cfg):
         else:
             control = await asyncio.start_unix_server(hub.control, path)
         async with control:
-            await asyncio.Future()
+            if sys.platform == "win32":
+                with _ConsoleStop(path):
+                    await asyncio.Future()
+            else:
+                await asyncio.Future()
