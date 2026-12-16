@@ -38,7 +38,7 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 |---|---|---|
 | Process identity, window list | `OpenProcess` + `GetProcessTimes` (exited processes refused), `EnumWindows`, `IsWindowVisible`, `IsIconic`, `DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS` | `winlist.rs` |
 | Capture, full screen | Windows.Graphics.Capture monitor item, D3D11 staging readback, WIC JPEG | `frame.rs` (crop, downscale to 1920 wide) |
-| Capture, Private mode | one capture item per top-level window of the target, composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
+| Capture, Private mode | one capture item per top-level window of the target that is not a tool window (capture refuses those), composited on black; no window or a failed window capture means no frame; `Frame.owner` is the target | `frame.rs` (composite), `winlist.rs` (paint order) |
 | Accessibility | `IUIAutomation`, `ElementFromHandleBuildCache` on the target's windows, one cache request (control view, subtree) | `uia.rs` (`to_ax`, rect mapping, re-locating an element) |
 | Secure fields | `IsPassword` cached; the value is never in the cache request and is read afterwards for plain fields only, never for a password field or under one; a password field is never acted on by element | `uia.rs` (`reads_value`, `plan_act`) |
 | Act, background | `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, `ValuePattern.SetValue`, `SetFocus`; raw lines as messages posted to the target's own windows (`WindowFromPoint` checked against the target; keys go to the target thread's focus window, or, when Windows reports none because the app is in the background, its caret window, active window, then topmost window). The pointer never moves. Shortcuts with modifiers need drive mode. | `uia.rs` (`plan_act`), `background.rs`, `winlist.rs` (`first_window`) |
@@ -92,16 +92,45 @@ appeared in any tree, every read and frame was the fixture's, a full-screen
 frame is a JPEG of the primary display, and the hooks turn the user's Esc
 twice into a stop while ignoring the agent's own tagged Esc.
 
-## What has never run on real Windows
+## What has run on real Windows
 
-Everything under `src/win/`, the fixture app and `tests/e2e_windows.rs` have
-only been type-checked (`make check-windows`); there was no Windows machine
-and the `windows-latest` CI job is waiting on GitHub Actions billing. The
-first run there is the real test of: capture (monitor and per-window, the
-first-frame wait, resize handling), the WIC JPEG settings, the UIA cache
-request and pattern calls, posted background messages, SendInput, the hooks,
-the fixture's element numbering, and the MSI. The OS-neutral modules listed
-above are fully tested on macOS.
+First run: Windows 10 22H2 (build 19045), December 2026, the client built
+with the `x86_64-pc-windows-gnu` toolchain (1.100.0; the machine has no MSVC.
+On that target raw-dylib import libraries need `dlltool.exe`: put the
+toolchain's `lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained` folder on
+PATH, or every crate that uses one fails with "error calling dlltool").
+
+Passed there:
+
+- Every client test (127, the real brain with the scripted model included),
+  clippy with `-D warnings`, the release build.
+- `tests/e2e_windows.rs`: the Private-mode UI Automation session (8 s) and
+  full-screen capture. The capture test also passes on a hidden desktop
+  (one made with `CreateDesktop`, not switched to): a monitor can be captured
+  there, a window cannot.
+- The release binary against a real brain: `--fake`, `--private` in dry-run,
+  `--mode guide`, and the connection check; exit codes 0, 1 and 2 as above.
+
+Found and fixed there (see the log):
+
+- Private mode failed closed on the first frame: the fixture's process grows
+  visible tool windows it did not make (an input-method indicator, an overlay
+  another program injects), and capture refuses a tool window. Tool windows
+  are not part of a Private-mode frame any more; `tests/diag_capture_windows.rs`
+  prints the answer per window.
+- `--help` exited 2.
+
+Measured with the diagnostic on that desktop: capture refused all 14 visible
+windows that carry `WS_EX_TOOLWINDOW` and accepted all 15 other visible
+windows, minimized ones included.
+
+Not run there, because they inject keys into the window that has focus and
+the desktop was in use: `the_hooks_see_the_users_escape_twice_and_ignore_the_agents`
+and `drive_holds_are_tracked_released_and_kept_on_the_target`. So the drive
+fixes in the table above have still not run on a real desktop.
+
+Never checked: a Store app frame (the one frame on that desktop was cloaked)
+and the MSI.
 
 ## Packaging
 
