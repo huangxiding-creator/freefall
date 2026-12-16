@@ -117,11 +117,40 @@ _REMOTE_SCRIPT = (
     rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*{_TARGET}"
     rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
 )
-DENY_TEXT = re.compile(
-    r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
-    re.I | re.M,
+# The dangerous words on their own.
+_DENY_WORDS = (
+    r"rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{"
+    r"|\bdiskutil\s+erase|csrutil\s+disable"
 )
+
+
+class _DenyText:
+    """The dangerous-text rule: the words, or `_REMOTE_SCRIPT`.
+
+    `search` answers what the one pattern `words|_REMOTE_SCRIPT` answers, in
+    less time on most text. Both halves of _REMOTE_SCRIPT need a fetch program
+    (curl, wget), so text without one gets the words scan alone. The full scan
+    restarts at every shell word: on "sh$(" repeated up to MAX_TYPE_CHARS it
+    takes 2,000 starts of 2,000 characters, 55 ms on one 2.3 GHz core under
+    Python 3.13, where the gate asks that this check stay under 50 ms.
+    """
+
+    def __init__(self) -> None:
+        self.full: re.Pattern[str] = re.compile(rf"{_DENY_WORDS}|{_REMOTE_SCRIPT}", re.I | re.M)
+        self.words: re.Pattern[str] = re.compile(_DENY_WORDS, re.I | re.M)
+        self.fetch: re.Pattern[str] = re.compile(_FETCH, re.I)
+
+    def search(self, text: str) -> re.Match[str] | None:
+        if self.fetch.search(text) is None:
+            return self.words.search(text)
+        return self.full.search(text)
+
+    def __getattr__(self, name: str):
+        # pattern, flags, finditer, sub: whatever a compiled pattern has.
+        return getattr(self.full, name)
+
+
+DENY_TEXT = _DenyText()
 # Match command positions (including shell wrappers and pipelines) instead
 # of blocking ordinary prose such as "please format the report".
 WINDOWS_DENY_TEXT = re.compile(
