@@ -1155,6 +1155,26 @@ class Session:
                     raise ValueError("interrupted") from None
                 finally:
                     await self.label("Listening")
+            case "elements":
+                # AI-Station addition (2026-12-18): let a planner outside the brain read the
+                # numbered accessibility table exactly as the planner prompt renders it, so it can
+                # write `press #N` / `type #N "..."` lines itself and send them through `act`.
+                # Measured reason: the small vision model available here repeats its plan every
+                # turn instead of writing `done` (a sent message would be sent again). Only a
+                # client session has a table; a local session (no client) has none.
+                f = self.ring.newest()
+                table = None
+                if f is not None and self.target_app and not self.local:
+                    table = self.elements.for_frame(f.width, f.height)
+                if table is None:
+                    return dict(lines=[], elements=[], frame=None, note="no accessibility table for the newest frame")
+                return dict(
+                    lines=table.lines("pixels"),
+                    elements=[dict(n=n, **el) for n, el in table.elements.items()],
+                    frame=[table.width, table.height],
+                    frame_seq=table.frame_seq,
+                    truncated=table.truncated,
+                )
             case "decide":
                 # The newest frames go to the decider's model: the menu bar
                 # shows Thinking meanwhile, not idle (#108). A running task

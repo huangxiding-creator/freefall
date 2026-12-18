@@ -10,6 +10,8 @@
 //! captured or touched. Without `--fake` the OS backends are used once they
 //! exist. A headless client denies every confirmation.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
@@ -27,6 +29,9 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Stay connected without a planner task, for a planner outside the brain
+    /// (AI-Station addition, 2026-12-18): see [`hold`].
+    pub hold: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +42,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        hold: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,6 +54,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--hold" => a.hold = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -71,8 +78,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 
 /// The command line of a client binary (Windows and Linux share it); printed
 /// for a bad argument. Every flag is optional: `--help` says what each does.
-pub const USAGE: &str = "usage: <client> [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] \
-                        [--private APP] [--seconds N]";
+pub const USAGE: &str = "usage: <client> [--fake] [--hold] [--brain URL] [--text TEXT] \
+                        [--mode dry-run|background|guide] [--private APP] [--seconds N]";
 
 /// `--help` or `-h` on the command line, as a flag: the value of `--text` or
 /// another flag that takes one is a request, not a question for the client.
@@ -104,7 +111,7 @@ pub fn program_name(fallback: &str) -> String {
 /// flag. A user who asks for help has made no mistake, so it is not an error.
 pub fn help(program: &str) -> String {
     let mut lines = vec![format!(
-        "usage: {program} [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] \
+        "usage: {program} [--fake] [--hold] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] \
          [--private APP] [--seconds N]"
     )];
     lines.extend(
@@ -114,6 +121,9 @@ pub fn help(program: &str) -> String {
             "Esc twice stops the run.",
             "",
             "--fake          fake backends: nothing on this machine is captured or touched",
+            "--hold          stay connected without a task, for a planner outside the brain: frames keep",
+            "                flowing and command lines arrive through the brain's loopback control channel,",
+            "                until stdin closes or --seconds run out",
         ]
         .map(String::from),
     );
@@ -139,6 +149,66 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     start_time: 1,
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
+const HOLD_TIMEOUT: &str = "hold timed out before stdin closed";
+
+/// Stay connected for a planner outside the brain (AI-Station addition, 2026-12-18).
+///
+/// The measured reason: the small vision model available on that machine repeats its
+/// plan every turn instead of writing `done`, so a sent message would be sent again.
+/// The station's own agent session plans instead: it reads the numbered accessibility
+/// table and the frame through the brain's loopback control channel and sends each
+/// command line through `act`. Nothing is planned here: the client keeps answering
+/// the brain (a frame once a second, the element table after each) until stdin
+/// closes or `budget` runs out. Esc twice still stops everything, and every command
+/// still passes the mode gate and the user monitor in `Client`.
+fn hold<T: Transport>(c: &mut Client<T>, budget: Duration) -> Result<(), String> {
+    let start = Instant::now();
+    let stdin_closed = Arc::new(AtomicBool::new(false));
+    {
+        // A reader thread: only the end of stdin matters, so lines typed on stdin are read and ignored.
+        let flag = Arc::clone(&stdin_closed);
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            let mut locked = stdin.lock();
+            loop {
+                line.clear();
+                match locked.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            flag.store(true, Ordering::Relaxed);
+        });
+    }
+    let mut last_frame = Duration::ZERO;
+    loop {
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(HOLD_TIMEOUT.into());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        c.pump(remaining.min(Duration::from_millis(100)))?;
+        if c.stopped() {
+            return Ok(());
+        }
+        if stdin_closed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let now = start.elapsed();
+        if now >= budget {
+            return Err(HOLD_TIMEOUT.into());
+        }
+        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = now;
+        }
+    }
+}
 
 /// The binaries' exit code for a run: 0 when the task finished (or there was
 /// no task, only a connection check), 1 with the reason on stderr otherwise.
@@ -253,6 +323,7 @@ pub fn run_with_output(
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
     let outcome = match &a.text {
+        None if a.hold => hold(&mut c, Duration::from_secs(a.seconds)),
         None => Ok(()), // a connection check
         Some(text) => {
             c.send_text(text)?;
@@ -387,6 +458,12 @@ mod tests {
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
+        assert!(!parse_args(&s(&[])).unwrap().hold, "--hold is opt-in");
+        assert!(parse_args(&s(&["--hold", "--private", "notepad"])).unwrap().hold);
+        assert!(
+            help("freefall-windows").contains("--hold"),
+            "--hold is described in --help"
+        );
         assert!(asked_for_help(&s(&["--help"])) && asked_for_help(&s(&["--text", "hi", "-h"])));
         assert!(
             !asked_for_help(&s(&["--text", "--help"])),
