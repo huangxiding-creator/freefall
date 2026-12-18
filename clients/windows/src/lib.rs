@@ -41,8 +41,14 @@ pub fn disclosure(a: &Args) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
+    // AI-Station: drive mode moves the real pointer and types real keys. Say so.
+    let drive = if a.mode == freefall_client_core::protocol::Mode::Drive {
+        " Drive mode: Freefall moves your pointer and types real keys, on that app only."
+    } else {
+        ""
+    };
     format!(
-        "Freefall is sharing {what} with the brain at {} until this run ends. \
+        "Freefall is sharing {what} with the brain at {} until this run ends.{drive} \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
          Esc twice may not reach Freefall while a window running as administrator has focus; \
          click another window first, or close this terminal to stop.",
@@ -115,6 +121,15 @@ mod tests {
         );
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
+    }
+
+    #[test]
+    fn drive_mode_says_that_it_moves_the_pointer() {
+        let flags = ["--mode", "drive", "--private", "notepad", "--consent-drive"].map(String::from);
+        let drive = runner::parse_args(&flags).unwrap();
+        assert!(disclosure(&drive).contains("Drive mode: Freefall moves your pointer"));
+        let plan = ["--private", "notepad"].map(String::from);
+        assert!(!disclosure(&runner::parse_args(&plan).unwrap()).contains("Drive mode"));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::backend::Backends;
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::safety::ConfirmPolicy;
 use crate::session::{Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
@@ -32,6 +33,15 @@ pub struct Args {
     /// Stay connected without a planner task, for a planner outside the brain
     /// (AI-Station addition, 2026-12-18): see [`hold`].
     pub hold: bool,
+    /// The user's explicit consent to drive mode, for a planner outside the
+    /// brain (AI-Station addition, 2026-12-18). The station's wrapper passes it
+    /// only on the user's explicit order for one run, after writing its ledger.
+    pub drive_consent: bool,
+    /// Answer the brain's confirmation requests with approval (AI-Station
+    /// addition, 2026-12-18). The station's gate takes the app's place in
+    /// deciding who confirms; without this flag every confirmation is denied,
+    /// as before. Needs [`Args::drive_consent`].
+    pub approve_confirms: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -43,6 +53,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         hold: false,
+        drive_consent: false,
+        approve_confirms: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -55,11 +67,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--hold" => a.hold = true,
+            "--consent-drive" => a.drive_consent = true,
+            "--approve-confirms" => a.approve_confirms = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
+    // Upstream: drive stays refused until (1) a consent flow exists and
     // (2) the drive fixes from the #55 review have run on a real Windows
     // desktop: held keys left out of the modifier guard and released on Esc
     // twice, takeover, a cut-short SendInput and exit (plan::Held,
@@ -67,8 +81,17 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // AI-Station (2026-12-18): (1) is this flag, passed by the station's
+    // wrapper only on the user's explicit order for one run. Without it,
+    // drive is refused as before.
+    if a.mode == Mode::Drive && !a.drive_consent {
+        return Err("drive mode needs --consent-drive: the user's explicit consent for this run".into());
+    }
+    if a.drive_consent && a.mode != Mode::Drive {
+        return Err("--consent-drive needs --mode drive".into());
+    }
+    if a.approve_confirms && !a.drive_consent {
+        return Err("--approve-confirms needs --consent-drive: confirmations are approved only under the user's explicit consent".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
@@ -79,7 +102,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 /// The command line of a client binary (Windows and Linux share it); printed
 /// for a bad argument. Every flag is optional: `--help` says what each does.
 pub const USAGE: &str = "usage: <client> [--fake] [--hold] [--brain URL] [--text TEXT] \
-                        [--mode dry-run|background|guide] [--private APP] [--seconds N]";
+                        [--mode dry-run|background|guide|drive] [--private APP] [--seconds N] \
+                        [--consent-drive --approve-confirms]";
 
 /// `--help` or `-h` on the command line, as a flag: the value of `--text` or
 /// another flag that takes one is a request, not a question for the client.
@@ -111,8 +135,8 @@ pub fn program_name(fallback: &str) -> String {
 /// flag. A user who asks for help has made no mistake, so it is not an error.
 pub fn help(program: &str) -> String {
     let mut lines = vec![format!(
-        "usage: {program} [--fake] [--hold] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] \
-         [--private APP] [--seconds N]"
+        "usage: {program} [--fake] [--hold] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] \
+         [--private APP] [--seconds N] [--consent-drive --approve-confirms]"
     )];
     lines.extend(
         [
@@ -124,6 +148,10 @@ pub fn help(program: &str) -> String {
             "--hold          stay connected without a task, for a planner outside the brain: frames keep",
             "                flowing and command lines arrive through the brain's loopback control channel,",
             "                until stdin closes or --seconds run out",
+            "--consent-drive the user's explicit consent to --mode drive for this run (real pointer",
+            "                and key input, on the bound app only in Private mode); without it drive is refused",
+            "--approve-confirms  answer the brain's confirmation requests with approval: the caller",
+            "                decides who confirms; needs --consent-drive. Without it every confirmation is denied",
         ]
         .map(String::from),
     );
@@ -298,6 +326,10 @@ pub fn run_with_output(
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.drive_consent = a.drive_consent;
+    if a.approve_confirms {
+        cfg.confirm = ConfirmPolicy::Approve;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -455,14 +487,50 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert!(
+            parse_args(&s(&["--mode", "drive"])).is_err(),
+            "drive needs explicit consent"
+        );
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
+        // AI-Station: drive and approved confirmations are opt-in, one per flag.
+        let drive = parse_args(&s(&["--mode", "drive", "--private", "notepad", "--consent-drive"])).unwrap();
+        assert_eq!(
+            (drive.mode, drive.drive_consent, drive.approve_confirms),
+            (Mode::Drive, true, false)
+        );
+        let both = parse_args(&s(&["--mode", "drive", "--consent-drive", "--approve-confirms"])).unwrap();
+        assert!(both.approve_confirms, "approved confirmations need the consent flag");
+        assert!(
+            parse_args(&s(&["--consent-drive"])).is_err(),
+            "consent without drive mode"
+        );
+        assert!(
+            parse_args(&s(&["--approve-confirms"])).is_err(),
+            "approved confirmations need consent"
+        );
+        assert!(
+            parse_args(&s(&[
+                "--mode",
+                "drive",
+                "--consent-drive",
+                "--approve-confirms",
+                "--approve-confirms"
+            ]))
+            .is_ok()
+        );
+        let plain = parse_args(&s(&[])).unwrap();
+        assert!(!plain.drive_consent && !plain.approve_confirms, "both default to off");
         assert!(!parse_args(&s(&[])).unwrap().hold, "--hold is opt-in");
         assert!(parse_args(&s(&["--hold", "--private", "notepad"])).unwrap().hold);
         assert!(
             help("freefall-windows").contains("--hold"),
             "--hold is described in --help"
+        );
+        let drive_help = help("freefall-windows");
+        assert!(
+            drive_help.contains("--consent-drive") && drive_help.contains("--approve-confirms"),
+            "the drive flags are described in --help"
         );
         assert!(asked_for_help(&s(&["--help"])) && asked_for_help(&s(&["--text", "hi", "-h"])));
         assert!(
